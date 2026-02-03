@@ -1,0 +1,269 @@
+/**
+ * Wufoo to Google Sheets Integration
+ * 
+ * Instructions:
+ * 1. Run the 'setup' function once to link this script to the active spreadsheet.
+ * 2. Deploy this script as a Web App:
+ *    - Execute as: Me
+ *    - Who has access: Anyone
+ * 3. Copy the Web App URL and paste it into your Wufoo Form's Webhook settings.
+ *    - Enable "Include Field Structure" in Wufoo Webhook settings if available/needed, 
+ *      though this script expects it in the payload.
+ */
+// Store the Spreadsheet ID in script properties
+function setup() { 
+  const scriptProperties = PropertiesService.getScriptProperties();
+  const ssid = SpreadsheetApp.getActiveSpreadsheet().getId();
+  scriptProperties.setProperty('ssid', ssid);
+  Logger.log('Script linked to Spreadsheet ID: ' + ssid);
+  Browser.msgBox('Success! Script linked to this spreadsheet.');
+}
+// Helper to show the API Endpoint URL
+function showAPIEndpoint() {
+  const ep = ScriptApp.getService().getUrl();
+  Browser.msgBox("Your API Endpoint: " + ep);
+}
+// Main Webhook Handler
+function doPost(e) {
+  try {
+    // 1. Basic Validation
+    if (!e || !e.parameter) {
+      Logger.log("No parameters found in the request.");
+      return ContentService.createTextOutput("Error: No parameters found").setMimeType(ContentService.MimeType.TEXT);
+    }
+    // 2. Get the linked Spreadsheet
+    const ssid = PropertiesService.getScriptProperties().getProperty('ssid');
+    if (!ssid) {
+      Logger.log("Spreadsheet ID not found. Run setup() first.");
+      return ContentService.createTextOutput("Error: Script not linked to a spreadsheet. Run setup() first.").setMimeType(ContentService.MimeType.TEXT);
+    }
+    
+    const sheet = SpreadsheetApp.openById(ssid).getSheets()[0]; // Default to first sheet
+    
+    // 3. Parse Parameters
+    const params = e.parameter;
+    
+    // Initial flat object with metadata
+    const wufooFlat = [
+      {id: 'EntryId', label: 'EntryId', val: params.EntryId}, 
+      {id: 'DateCreated', label: 'DateCreated', val: params.DateCreated},
+      {id: 'CreatedBy', label: 'CreatedBy', val: params.CreatedBy},
+      {id: 'IP', label: 'IP', val: params.IP}
+    ];
+    // 4. Parse Field Structure
+    // Wufoo sends a 'FieldStructure' parameter containing the form schema JSON
+    if (!params.FieldStructure) {
+      Logger.log("FieldStructure parameter is missing.");
+      return ContentService.createTextOutput("Error: FieldStructure missing").setMimeType(ContentService.MimeType.TEXT);
+    }
+    let fieldInfo;
+    try {
+      // Handle case where FieldStructure might be already an object or a string
+      fieldInfo = (typeof params.FieldStructure === 'string') ? JSON.parse(params.FieldStructure).Fields : params.FieldStructure.Fields;
+    } catch (err) {
+      Logger.log("Error parsing FieldStructure: " + err);
+      return ContentService.createTextOutput("Error: Invalid FieldStructure JSON").setMimeType(ContentService.MimeType.TEXT);
+    }
+    // 5. Flatten the Field Data
+    fieldInfo.forEach(f => {
+      if (f.SubFields) {      
+        f.SubFields.forEach(s => {
+          // Handle different subfield types
+          let label = f.Title;
+          if (f.Type === "shortname") {
+            label = s.Label + " Name"; // e.g., First Name, Last Name
+          } else if (f.Type === "address" || f.Type === "likert") {
+            label = s.Label; // e.g., City, State, or Likert Statement
+          } else {
+            label = f.Title + " - " + s.Label; // Fallback
+          }
+          
+          wufooFlat.push({
+            id: s.ID, 
+            val: params[s.ID] || '', 
+            label: label
+          });
+        });
+      } else {
+        // Standard fields
+        if (f.Type === "file") {
+          // For file uploads, Wufoo sends the URL in a parameter named {ID}-url (sometimes) 
+          // or just the filename in {ID}. The user's script checked {ID}-url.
+          // We'll check both or prioritize the URL.
+          const fileUrl = params[f.ID + "-url"] || params[f.ID] || '';
+          wufooFlat.push({id: f.ID, val: fileUrl, label: f.Title});
+        } else {        
+          wufooFlat.push({id: f.ID, val: params[f.ID] || '', label: f.Title});
+        }
+      }
+    });
+    // 6. Sync Headers
+    const sheetHeaders = getSheetHeaders(sheet);
+    let fieldAddition = false;
+    let labelChange = false;
+    // Check for new fields or label changes
+    wufooFlat.forEach(wuf => {
+      const headerMatch = findHeaderMatch(wuf.id, sheetHeaders);
+      
+      if (!headerMatch) {
+        // New field found
+        fieldAddition = true;
+        labelChange = true; // If we add a field, we definitely need to write labels
+        sheetHeaders.fields.push(wuf.id);
+        sheetHeaders.labels.push(wuf.label);
+      } else if (headerMatch.label !== wuf.label) {
+        // Label updated
+        labelChange = true;
+        sheetHeaders.labels[headerMatch.index] = wuf.label;     
+      }
+    });
+    // Update Headers in Sheet if needed
+    if (fieldAddition) {
+      // Update the hidden ID row (Row 1)
+      sheet.getRange(1, 1, 1, sheetHeaders.fields.length).setValues([sheetHeaders.fields]);
+    }
+    if (labelChange) {
+      // Update the visible Label row (Row 2)
+      sheet.getRange(2, 1, 1, sheetHeaders.labels.length).setValues([sheetHeaders.labels]);
+    }
+    // 7. Append Data
+    const orderedResponses = sheetHeaders.fields.map(fId => findResponseMatch(fId, wufooFlat));
+    sheet.appendRow(orderedResponses);
+    return ContentService.createTextOutput("ok").setMimeType(ContentService.MimeType.TEXT);
+  } catch (error) {
+    Logger.log("Fatal Error in doPost: " + error);
+    return ContentService.createTextOutput("Error: " + error.toString()).setMimeType(ContentService.MimeType.TEXT);
+  }
+}
+// --- Helpers ---
+function getSheetHeaders(sheet) {
+  const lastCol = sheet.getLastColumn();
+  if (lastCol === 0) return {fields: [], labels: []};
+  
+  const headers = sheet.getRange(1, 1, 2, lastCol).getValues();
+  // Row 1: IDs, Row 2: Labels
+  return {fields: headers[0], labels: headers[1]};
+}
+function findResponseMatch(id, flatData) {
+  const match = flatData.find(item => item.id === id);
+  return match ? match.val : '';
+}
+function findHeaderMatch(id, sheetHeaders) {
+  const index = sheetHeaders.fields.indexOf(id);
+  if (index !== -1) {
+    return {
+      field: sheetHeaders.fields[index], 
+      label: sheetHeaders.labels[index], 
+      index: index
+    };
+  }
+  return null;
+}
+// --- Test Function (Run this in the editor) ---
+function test() {
+  // Mock the event object 'e' with the user's provided sample data
+  const e = {
+    parameter: { 
+      Field114: "DC",
+      Field115: "20500",
+      Field116: "United States",
+      Field117: "20141204",
+      Field110: "wufoo_logo.gif",
+      Field111: "1600 Pennsylvania Ave",
+      Field112: "",
+      Field113: "Washington",
+      Field118: "wufoo@wufoo.com",
+      Field119: "0:05:01",
+      Field122: "10.25",
+      CreatedBy: "public",
+      HandshakeKey: "",
+      "Field110-url": "https://limechile.wufoo.com/cabinet/zail0690swvega/fo4XjbmJoAM%3D/wufoo_logo.gif",
+      EntryId: "1",
+      IP: "66.43.16.227",
+      Field121: "http://wufoo.com",
+      Field106: "Second Choice",
+      Field120: "3125551212",
+      Field104: "hello",
+      Field124: "Agree",
+      Field109: "Wood",
+      Field108: "Jed",
+      Field123: "Disagree",
+      Field223: "4",
+      Field1: "Single line",
+      Field2: "27",
+      Field3: "Here is a paragraph",
+      Field4: "First Choice",
+      Field5: "",
+      Field6: "Third Choice",
+      DateCreated: "2014-12-03 08:05:53",
+      "FieldStructure": JSON.stringify({  
+        "Fields": [
+          {"Title":"Single Line Text","Instructions":"","IsRequired":"0","ClassNames":"","DefaultVal":"","Page":"1","Type":"text","ID":"Field1"},
+          {"Title":"Number","Instructions":"","IsRequired":"0","ClassNames":"","DefaultVal":"","Page":"1","Type":"number","ID":"Field2"},
+          {"Title":"Paragraph","Instructions":"","IsRequired":"0","ClassNames":"","DefaultVal":"","Page":"1","Type":"textarea","ID":"Field3"},
+          {"Title":"Check All That Apply","Instructions":"","IsRequired":"0","ClassNames":"","DefaultVal":"0","Page":"1",
+            "SubFields":[
+              {"DefaultVal":"0","ID":"Field4","Label":"First Choice"},
+              {"DefaultVal":"0","ID":"Field5","Label":"Second Choice"},
+              {"DefaultVal":"0","ID":"Field6","Label":"Third Choice"}
+            ],
+            "Type":"checkbox","ID":"Field4"},
+          {"Title":"Select a Choice","Instructions":"","IsRequired":"0","ClassNames":"","DefaultVal":"","Page":"1",
+            "Choices":[
+              {"Label":"First Choice"},
+              {"Label":"Second Choice"},
+              {"Label":"Third Choice"},
+              {"Label":"Other"}
+            ],
+            "Type":"radio","ID":"Field104","HasOtherField":true},
+          {"Title":"Select a Choice","Instructions":"","IsRequired":"0","ClassNames":"","DefaultVal":"","Page":"1",
+            "Choices":[
+              {"Label":""},
+              {"Label":"First Choice"},
+              {"Label":"Second Choice"},
+              {"Label":"Third Choice"}],
+            "Type":"select","ID":"Field106","HasOtherField":false},
+          {"Title":"Name","Instructions":"","IsRequired":"0","ClassNames":"","DefaultVal":"","Page":"1",
+            "SubFields":[
+            {"DefaultVal":"","ID":"Field108","Label":"First"},
+            {"DefaultVal":"","ID":"Field109","Label":"Last"}
+            ],
+            "Type":"shortname","ID":"Field108"},
+          {"Title":"Attach a File","Instructions":"","IsRequired":"0","ClassNames":"","DefaultVal":"","Page":"1","Type":"file","ID":"Field110"},
+          {"Title":"Address","Instructions":"","IsRequired":"0","ClassNames":"","DefaultVal":"","Page":"1",
+            "SubFields":[
+            {"DefaultVal":"","ID":"Field111","Label":"Street Address"},
+            {"DefaultVal":"","ID":"Field112","Label":"Address Line 2"},
+            {"DefaultVal":"","ID":"Field113","Label":"City"},
+            {"DefaultVal":"","ID":"Field114","Label":"State / Province / Region"},
+            {"DefaultVal":"","ID":"Field115","Label":"Postal / Zip Code"},
+            {"DefaultVal":"","ID":"Field116","Label":"Country"}],
+            "Type":"address","ID":"Field111"},
+          {"Title":"Date","Instructions":"","IsRequired":"0","ClassNames":"","DefaultVal":"","Page":"1","Type":"date","ID":"Field117"},
+          {"Title":"Email","Instructions":"","IsRequired":"0","ClassNames":"","DefaultVal":"","Page":"1","Type":"email","ID":"Field118"},
+          {"Title":"Time","Instructions":"","IsRequired":"0","ClassNames":"","DefaultVal":"","Page":"1","Type":"time","ID":"Field119"},
+          {"Title":"Phone Number","Instructions":"","IsRequired":"0","ClassNames":"","DefaultVal":"","Page":"1","Type":"phone","ID":"Field120"},
+          {"Title":"Website","Instructions":"","IsRequired":"0","ClassNames":"","DefaultVal":"","Page":"1","Type":"url","ID":"Field121"},
+          {"Title":"Amount","Instructions":"","IsRequired":"0","ClassNames":"","DefaultVal":"","Page":"1","Type":"money","ID":"Field122"},
+          {"Title":"Evaluate the following statements.","Instructions":"","IsRequired":"0","ClassNames":"","DefaultVal":"0","Page":"1",
+            "SubFields":[
+              {"DefaultVal":"0","ID":"Field123","Label":"Statement One"},
+              {"DefaultVal":"0","ID":"Field124","Label":"Statement Two"},
+              {"DefaultVal":"0","ID":"Field125","Label":"Statement Three"}],
+            "Choices":[
+              {"Score":1,"Label":"Strongly Disagree"},
+              {"Score":2,"Label":"Disagree"},
+              {"Score":3,"Label":"Agree"},
+              {"Score":4,"Label":"Strongly Agree"}],
+            "Type":"likert","ID":"Field123","HasOtherField":false},
+          {"Title":"Rating","Instructions":"","IsRequired":"0","ClassNames":"","DefaultVal":"","Page":"1","Type":"rating","ID":"Field223"}
+        ]
+      })
+    }
+  };
+  
+  // NOTE: This test will fail if the script is not linked to a real spreadsheet via setup()
+  // because PropertiesService needs to have 'ssid' set.
+  // For testing in the editor, you might want to temporarily hardcode an ID or run setup() first.
+  Logger.log(doPost(e).getContent());
+}
